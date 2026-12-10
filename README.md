@@ -46,6 +46,141 @@ my_project:
 
 `dbt init` is supported too (a `profile_template.yml` ships with the adapter).
 
+## Authentication
+
+`auth_method` picks the credential the adapter presents to the edge. Without it, a
+profile with `username` uses `password` (Basic), as before; a profile with only `token`
+or `token_file` uses `token`, and one with only `token_command` uses `token_command`.
+
+| `auth_method` | for | fields |
+| --- | --- | --- |
+| `password` | qod database users | `username`, `password` |
+| `token` | a QoD personal access token (`qod_pat_...`) or an OIDC access token obtained elsewhere | `token`, or `token_file` |
+| `client_credentials` | service principals / robots (OAuth 2.0 client credentials) | `client_id`, `client_secret`, `issuer` or `token_endpoint`, `scope` and/or `audience` |
+| `device_code` | people (OAuth 2.0 device authorization grant) | `client_id`, `issuer` (or `token_endpoint` + `device_authorization_endpoint`), `scope` |
+| `token_command` | anything else: `az`, `gcloud`, vault, a workload-identity helper... | `token_command` |
+
+The token methods send `Authorization: Bearer <token>` with the usual `tenant` / `pool`
+headers. The adapter speaks plain OAuth 2.0 / OpenID Connect on the Python standard
+library, so any provider QoD's tenant sign-in accepts works (Keycloak, Microsoft Entra
+ID, Okta, Auth0, Google...): there is no provider-specific code and no extra dependency.
+
+Common fields:
+
+- `issuer`: the OIDC issuer; the adapter reads `token_endpoint` and
+  `device_authorization_endpoint` from `<issuer>/.well-known/openid-configuration`.
+  Set `token_endpoint` (and `device_authorization_endpoint`) to skip discovery.
+- `scope`, `audience`: sent as is on token requests (`audience` only when set).
+- `token_endpoint_auth_method`: `client_secret_post` or `client_secret_basic`; by
+  default `client_secret_post`, unless discovery lists only `client_secret_basic`.
+- `token_refresh_margin_s` (default `300`): renew a token this many seconds before it
+  expires (capped at half its lifetime).
+- `token_cache_dir`: where `device_code` keeps its refresh token (default: the user
+  cache directory, `%LOCALAPPDATA%\dbt-qod`, `~/Library/Caches/dbt-qod` or
+  `~/.cache/dbt-qod`).
+
+Secrets (`password`, `token`, `client_secret`, `token_command`) are never shown by
+`dbt debug` nor logged. Keep them out of `profiles.yml` with `env_var()`.
+
+**Which QoD user is it?** The edge validates the token's signature, issuer and audience
+against the tenant's OIDC settings, then names the user by `preferred_username`, else
+`email` (only when the provider marks it verified), else `sub`. That user must exist in
+the tenant with a grant on the pool. An app-only token (client credentials) usually has
+no `preferred_username` nor `email`: its user is its `sub` (in Entra ID, the service
+principal's object id).
+
+### Examples
+
+Keycloak, service account:
+
+```yaml
+    prod:
+      type: qod
+      host: qod.example.com
+      database: acme_tpch
+      schema: analytics
+      tenant: acme
+      pool: bi
+      auth_method: client_credentials
+      issuer: https://sso.example.com/realms/qod
+      client_id: dbt-prod
+      client_secret: "{{ env_var('QOD_CLIENT_SECRET') }}"
+      threads: 4
+```
+
+Microsoft Entra ID, service principal (only generic settings: the v2 issuer of the
+directory and the `.default` scope of QoD's app registration):
+
+```yaml
+      auth_method: client_credentials
+      issuer: https://login.microsoftonline.com/<directory-tenant-id>/v2.0
+      client_id: <service-principal-client-id>
+      client_secret: "{{ env_var('QOD_CLIENT_SECRET') }}"
+      scope: <qod-app-client-id>/.default
+```
+
+QoD validates the v2 issuer, so QoD's app registration must issue v2 tokens
+(`requestedAccessTokenVersion: 2` in its manifest).
+
+Device code, for a person running dbt on their machine:
+
+```yaml
+      auth_method: device_code
+      issuer: https://sso.example.com/realms/qod
+      client_id: qod-cli                 # a public client with the device grant enabled
+      scope: openid offline_access
+```
+
+The first run prints a URL and a code on stderr; once signed in, the refresh token is
+cached (file mode 0600) and later runs sign in silently until it expires. Ask for
+`offline_access` when the provider issues refresh tokens only with it (Entra ID:
+`scope: <qod-app-client-id>/.default offline_access`). The token's audience must be the
+client id QoD validates (Keycloak: an audience mapper on the client).
+
+A QoD personal access token (tenant users only; not with `superuser: true`):
+
+```yaml
+      auth_method: token
+      token: "{{ env_var('QOD_PAT') }}"
+```
+
+A token file injected by the platform (CI OIDC, Kubernetes projected tokens), re-read
+whenever it changes:
+
+```yaml
+      auth_method: token
+      token_file: /var/run/secrets/qod/token
+```
+
+Any command that prints a token (the bare token, or JSON with `access_token` and
+optionally `expires_in`), run through the shell:
+
+```yaml
+      auth_method: token_command
+      token_command: az account get-access-token --scope <qod-app-client-id>/.default --query accessToken -o tsv
+```
+
+### Token expiry
+
+- One token provider per profile per process, shared by all dbt threads: a token is
+  requested once, not per thread.
+- The expiry comes from the token response's `expires_in`, else the JWT `exp` claim
+  (read without verification, for timing only), else it is unknown (a PAT).
+- Before each statement, a connection whose token is within `token_refresh_margin_s` of
+  expiry is closed and reopened with a new token (refresh-token grant when one was
+  issued, else the original grant, a re-read `token_file`, or a re-run
+  `token_command`). This is safe because the adapter keeps no session state on the
+  edge (autocommit, no TEMP relations, no prepared statements across calls).
+- A statement the edge refuses as `UNAUTHENTICATED` is retried once on a new connection
+  with a renewed token. The edge authenticates a call, and checks its session, before
+  running anything, so the refused statement had not run. This also covers the edge's
+  session lifetime (`QOD_SESSION_TTL_SEC`, one hour by default, counted from the
+  connection's first call), which ends a session whatever the credential, Basic
+  included.
+- An inline `token` cannot be renewed: the adapter warns when it is about to expire.
+- Once a statement is running, its token expiring does not stop it: the edge checks
+  the session when the statement starts, not while it streams the result.
+
 ## Supported
 
 | dbt feature | status |
@@ -100,7 +235,7 @@ dbt build --full-refresh --profiles-dir .
 ## Layout
 
 ```
-dbt/adapters/qod/    credentials, connections (ADBC), relation, column, impl, Plugin
+dbt/adapters/qod/    credentials, auth (OAuth/OIDC tokens), connections (ADBC), relation, column, impl, Plugin
 dbt/include/qod/     dbt_project.yml, profile_template.yml, macros/ (DuckDB dialect)
 examples/jaffle_tpch/  runnable demo project + RUN_REPORT.md
 ```
@@ -111,7 +246,11 @@ examples/jaffle_tpch/  runnable demo project + RUN_REPORT.md
 python -m venv .venv && source .venv/bin/activate
 pip install -e '.[test]'          # adapter + dbt-tests-adapter conformance suite
 
-# conformance suite (needs a live qod edge + TPC-H demo; override via QOD_* env)
+# unit tests (no edge: fake OIDC provider + fake ADBC driver)
+pytest tests/unit
+
+# conformance suite (needs a live qod edge + TPC-H demo; override via QOD_* env;
+# QOD_AUTH_METHOD / QOD_OIDC_* run it with a bearer token, see tests/conftest.py)
 pytest tests/functional
 
 # build + validate distributions
