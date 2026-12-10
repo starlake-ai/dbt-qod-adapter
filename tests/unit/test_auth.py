@@ -227,6 +227,91 @@ def test_secure_and_loopback_urls_are_accepted(url):
     auth.require_secure_url(url)
 
 
+@pytest.fixture
+def sink():
+    """A second provider: where a redirect points."""
+    server = FakeOidc()
+    yield server
+    server.close()
+
+
+@pytest.mark.parametrize("client_auth", ["client_secret_basic", "client_secret_post"])
+def test_token_endpoint_redirect_is_refused_and_sends_nothing_there(idp, sink, client_auth):
+    # urllib would follow it as a GET carrying the client's Authorization header.
+    idp.redirect_post_to = sink.base + "/token"
+    s = cc_settings(
+        idp,
+        issuer=None,
+        token_endpoint=idp.base + "/token",
+        token_endpoint_auth_method=client_auth,
+    )
+    with pytest.raises(QodAuthError, match=r"answered with a redirect \(HTTP 302\)") as exc:
+        provider_for(s).token()
+    assert idp.client_secret not in str(exc.value)
+    assert len(idp.requests_to("/token")) == 1
+    assert sink.requests == []
+
+
+def test_discovery_redirect_to_an_insecure_url_is_refused(idp, sink):
+    port = sink.base.rsplit(":", 1)[1]
+    idp.redirect_get_to = f"http://127.1:{port}/realms/test/.well-known/openid-configuration"
+    with pytest.raises(QodAuthError, match="redirect target .* must be an https:// URL"):
+        provider_for(cc_settings(idp)).token()
+    assert sink.requests == []
+
+
+def test_discovery_redirect_to_an_accepted_url_is_followed(idp, sink):
+    idp.redirect_get_to = sink.issuer + "/.well-known/openid-configuration"
+    assert provider_for(cc_settings(idp)).token().value
+    assert len(sink.requests_to("openid-configuration")) == 1
+    assert len(sink.requests_to("/token")) == 1  # the endpoint the moved document names
+
+
+# --------------------------------------------------------------------------- failed renewal
+
+
+def test_failed_renewal_keeps_the_valid_token_and_backs_off(idp, clock, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(auth.logger, "warning", lambda m: warnings.append(m))
+    p = provider_for(cc_settings(idp, refresh_margin_s=300))
+    first = p.token()
+    idp.token_down = True
+    clock.advance(3600 - 200)  # due
+    assert p.token() is first
+    assert len(idp.requests_to("/token")) == 2
+    clock.advance(auth.RENEW_RETRY_S - 1)
+    assert p.token() is first  # within the back-off: no request
+    assert len(idp.requests_to("/token")) == 2
+    clock.advance(2)
+    assert p.token() is first
+    assert len(idp.requests_to("/token")) == 3
+    assert len(warnings) == 1 and "keeping the current one" in warnings[0]
+    assert first.value not in warnings[0] and idp.client_secret not in warnings[0]
+    idp.token_down = False
+    clock.advance(auth.RENEW_RETRY_S)
+    assert p.token().value != first.value
+
+
+def test_failed_renewal_is_raised_once_the_token_has_expired(idp, clock):
+    p = provider_for(cc_settings(idp))
+    p.token()
+    idp.token_down = True
+    clock.advance(3600)
+    with pytest.raises(QodAuthError, match="expired and could not be renewed.*HTTP 503"):
+        p.token()
+    with pytest.raises(QodAuthError, match="expired and could not be renewed"):
+        p.token()  # within the back-off: raised again without a request
+    assert len(idp.requests_to("/token")) == 2
+
+
+def test_a_rejected_token_is_never_kept(idp):
+    p = provider_for(cc_settings(idp))
+    old = p.token()
+    idp.token_down = True
+    with pytest.raises(OAuthError, match="HTTP 503"):
+        p.token(reject=old)
+
+
 # --------------------------------------------------------------------------- device code
 
 

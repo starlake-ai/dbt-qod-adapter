@@ -39,6 +39,8 @@ logger = AdapterLogger("qod")
 
 HTTP_TIMEOUT_S = 30
 COMMAND_TIMEOUT_S = 120
+# Seconds before a failed renewal of a token that is still valid is tried again.
+RENEW_RETRY_S = 30
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 OFFLINE_ACCESS = "offline_access"
 
@@ -54,6 +56,11 @@ def _now() -> float:
 
 class QodAuthError(DbtRuntimeError):
     """A token could not be obtained."""
+
+    @property
+    def reason(self) -> str:
+        """The message alone, without the `Runtime Error` heading `str()` adds."""
+        return str(self.msg)
 
 
 class OAuthError(QodAuthError):
@@ -184,6 +191,33 @@ def _read_json_body(resp: Any) -> Dict[str, Any]:
         return {}
 
 
+class _SecureRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a GET's redirect to a URL `require_secure_url` accepts; refuse a POST's.
+
+    urllib follows a POST's 301, 302 or 303 as a GET that keeps the request's headers, the
+    client's `Authorization: Basic` among them, to wherever the answer points, an http:// URL
+    or another host alike. A token or device-authorization endpoint has no reason to move, so
+    its redirect is refused; a discovery document may move, to a URL the same rule accepts.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        try:
+            if req.get_method() != "GET":
+                shown = req.full_url.split("?", 1)[0][:200]
+                raise QodAuthError(
+                    f"{shown} answered with a redirect (HTTP {code}); configure the URL it "
+                    "redirects to"
+                )
+            require_secure_url(newurl, "redirect target")
+        except QodAuthError:
+            fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_SecureRedirects())
+
+
 def http_json(
     url: str, form: Optional[Dict[str, str]] = None, headers: Optional[Dict[str, str]] = None
 ) -> Dict[str, Any]:
@@ -197,7 +231,8 @@ def http_json(
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310 - see require_secure_url
+        # require_secure_url above, and _SecureRedirects for every redirect.
+        with _opener.open(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err = _read_json_body(e)
@@ -298,20 +333,50 @@ class TokenProvider:
         self.settings = settings
         self._lock = threading.Lock()
         self._token: Optional[AccessToken] = None
+        self._failure: Optional[QodAuthError] = None  # the last failed renewal, until one works
+        self._retry_at = 0.0
 
     def token(self, reject: Optional[AccessToken] = None) -> AccessToken:
         """The current token, renewed first when due.
 
         `reject` is a token the edge refused: it is replaced unless another thread already
         replaced it (so N threads refused at once fetch one new token, not N).
+
+        A renewal that fails while the current token is still valid keeps that token, logs
+        one warning and is tried again after RENEW_RETRY_S, so an identity provider that is
+        down or slow holds no statement up; once the token has expired, the failure is
+        raised. A first token, and the replacement of a rejected one, are never deferred.
         """
         with self._lock:
             tok = self._token
             rejected = reject is not None and tok is not None and tok.value == reject.value
-            if tok is None or rejected or self._stale(tok):
-                tok = self._acquire(tok, rejected)
-                self._token = tok
-            return tok
+            if tok is not None and not rejected and not self._stale(tok):
+                return tok
+            if tok is not None and not rejected and _now() < self._retry_at:
+                return self._kept(tok)
+            try:
+                fresh = self._acquire(tok, rejected)
+            except QodAuthError as e:
+                if tok is None or rejected:
+                    raise
+                if self._failure is None:
+                    logger.warning(
+                        f"qod: could not renew the token; keeping the current one: {e.reason}"
+                    )
+                self._failure = e
+                self._retry_at = _now() + RENEW_RETRY_S
+                return self._kept(tok)
+            self._token = fresh
+            self._failure = None
+            self._retry_at = 0.0
+            return fresh
+
+    def _kept(self, tok: AccessToken) -> AccessToken:
+        """`tok` after a failed renewal, or the failure once `tok` has expired."""
+        if tok.expired():
+            why = self._failure.reason if self._failure is not None else "unknown"
+            raise QodAuthError(f"the token expired and could not be renewed: {why}")
+        return tok
 
     def _stale(self, tok: AccessToken) -> bool:
         return tok.refresh_due(self.settings.refresh_margin_s)
@@ -680,7 +745,8 @@ def default_cache_dir() -> Path:
 def write_private_file(path: Path, text: str) -> None:
     """Write `text` to `path` readable by its owner only (0600; the user profile ACL on Windows)."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = path.with_name(path.name + ".tmp")
+    # One temporary file per process: two dbt runs saving at once never write into one file.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, text.encode("utf-8"))

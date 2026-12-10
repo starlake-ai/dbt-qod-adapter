@@ -16,7 +16,7 @@ from dbt.adapters.sql import SQLConnectionManager
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.qod import auth
-from dbt.adapters.qod.auth import AccessToken, TokenProvider, provider_for
+from dbt.adapters.qod.auth import AccessToken, QodAuthError, TokenProvider, provider_for
 from dbt.adapters.qod.credentials import QodCredentials
 
 logger = AdapterLogger("qod")
@@ -205,29 +205,40 @@ class QodConnectionHandle:
             self._conn = None
 
     def ensure_fresh(self) -> None:
-        """Reopen before a statement when the connection is too old or its token is due.
+        """Reopen before a statement when that gives the connection a new edge session.
 
-        Too old: `max_connection_age_s` has passed since it was opened (QoD ends a session
-        at a fixed TTL after its handshake, whatever the credential). Due: the token is
-        within `token_refresh_margin_s` of expiry and the provider has a newer one. One
-        reopen covers both.
+        QoD ends a session at a fixed TTL after its handshake, whatever the credential.
+
+        - Password: a connection older than `max_connection_age_s` is reopened; its new
+          Basic handshake opens a new session.
+        - Bearer token: the edge keeps one session per token (and tenant / pool headers),
+          so a reopen on the same token lands in the same session, which still ends at the
+          same time. The connection is reopened when its token, within
+          `token_refresh_margin_s` of expiry, has been renewed: a new token opens a new
+          session. Otherwise the session's end is left to the retry on UNAUTHENTICATED.
+          A renewal that fails keeps the connection: the edge checked the token at the
+          handshake and does not check it again for that session.
         """
         p = self._provider
-        max_age = self._creds.max_connection_age_s
-        too_old = max_age > 0 and auth._now() - self.opened_at >= max_age
-        due = (
-            p is not None
-            and self.token is not None
-            and p.renewable
-            and self.token.refresh_due(self._creds.token_refresh_margin_s)
-        )
-        if not (too_old or due):
+        if p is None:
+            max_age = self._creds.max_connection_age_s
+            if max_age > 0 and auth._now() - self.opened_at >= max_age:
+                logger.debug("qod: reopening the connection (older than max_connection_age_s)")
+                self._close_conn()
+                self._open(None)
             return
-        fresh = p.token() if p is not None else None
-        renewed = fresh is not None and self.token is not None and fresh.value != self.token.value
-        if too_old or renewed:
-            why = "connection older than max_connection_age_s" if too_old else "token renewed"
-            logger.debug(f"qod: reopening the connection ({why})")
+        current = self.token
+        if current is None or not p.renewable:
+            return
+        if not current.refresh_due(self._creds.token_refresh_margin_s):
+            return
+        try:
+            fresh = p.token()
+        except QodAuthError as e:
+            logger.debug(f"qod: keeping the connection; its token could not be renewed: {e.reason}")
+            return
+        if fresh.value != current.value:
+            logger.debug("qod: reopening the connection (token renewed)")
             self._close_conn()
             self._open(fresh)
 

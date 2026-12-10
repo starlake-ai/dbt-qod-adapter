@@ -13,7 +13,7 @@ from dbt.adapters.contracts.connection import Connection, ConnectionState
 from dbt_common.exceptions import DbtRuntimeError
 
 from dbt.adapters.qod import auth, connections
-from dbt.adapters.qod.auth import AccessToken, AuthSettings, TokenProvider
+from dbt.adapters.qod.auth import AccessToken, AuthSettings, QodAuthError, TokenProvider
 from dbt.adapters.qod.connections import QodConnectionHandle, QodConnectionManager
 from dbt.adapters.qod.credentials import QodCredentials
 
@@ -90,6 +90,19 @@ class ListProvider(TokenProvider):
     def _acquire(self, current: Optional[AccessToken], rejected: bool) -> AccessToken:
         self.acquired += 1
         return self._queue.pop(0) if self._queue else current  # type: ignore[return-value]
+
+
+class FailingProvider(TokenProvider):
+    """Hands out one token, then fails every renewal (an identity provider that is down)."""
+
+    def __init__(self, first: AccessToken) -> None:
+        super().__init__(AuthSettings(method="token_command", token_command="x"))
+        self._first = first
+
+    def _acquire(self, current: Optional[AccessToken], rejected: bool) -> AccessToken:
+        if current is None:
+            return self._first
+        raise QodAuthError("idp down")
 
 
 @pytest.fixture
@@ -210,6 +223,23 @@ def test_static_token_is_never_reopened(adbc, clock):
     assert len(adbc.conns) == 1 and provider.acquired == 1
 
 
+def test_failed_renewal_keeps_the_connection(adbc, clock):
+    now = clock.t
+    provider = FailingProvider(AccessToken("tok-1", expires_at=now + 3600, obtained_at=now))
+    h = handle_with(adbc, provider)
+    cur = h.cursor()
+    clock.t = now + 3400  # due; the renewal fails while the token is still valid
+    cur.execute("select 1")
+    clock.t = now + 3700  # expired, and the renewal still fails
+    cur.execute("select 2")
+    assert len(adbc.conns) == 1
+    assert adbc.statements == [(0, "select 1"), (0, "select 2")]
+    # once the session ends, the retry's new connection needs a token: the failure surfaces
+    adbc.failures.append(unauthenticated())
+    with pytest.raises(QodAuthError, match="idp down"):
+        cur.execute("select 3")
+
+
 # --------------------------------------------------------------------------- retry
 
 
@@ -316,21 +346,30 @@ def test_old_password_connection_is_reopened(adbc, clock):
     assert len(adbc.conns) == 2
 
 
-def test_old_pat_connection_is_reopened_with_the_same_token(adbc, clock):
+def test_old_bearer_connection_with_an_unchanged_token_is_not_reopened(adbc, clock):
+    # The edge keeps one session per token: a reopen on the same token would land in it.
     conn = open_connection(creds(token="qod_pat_abc", max_connection_age_s=600))
     clock.t += 600
     conn.handle.cursor().execute("select 1")
+    assert len(adbc.conns) == 1
+    # the session's end is left to the retry, whose new connection opens a new session
+    adbc.failures.append(unauthenticated())
+    conn.handle.cursor().execute("select 2")
     assert [c[AUTH] for c in adbc.calls] == ["Bearer qod_pat_abc"] * 2
+    assert adbc.statements[-1] == (1, "select 2")
 
 
-def test_age_and_token_due_reopen_once(adbc, clock):
+def test_bearer_connection_is_reopened_on_a_renewed_token_not_by_age(adbc, clock):
     now = clock.t
-    t1 = AccessToken("tok-1", expires_at=now + 3600, obtained_at=now)
-    t2 = AccessToken("tok-2", expires_at=now + 7200, obtained_at=now + 3400)
+    t1 = AccessToken("tok-1", expires_at=now + 7200, obtained_at=now)
+    t2 = AccessToken("tok-2", expires_at=now + 14400, obtained_at=now + 6950)
     provider = ListProvider([t1, t2])
     h = handle_with(adbc, provider, max_connection_age_s=3300)
-    clock.t = now + 3400  # both too old and within the 300 s margin
+    clock.t = now + 3400  # older than max_connection_age_s, the token not due
     h.cursor().execute("select 1")
+    assert len(adbc.conns) == 1 and provider.acquired == 1
+    clock.t = now + 6950  # 250 s left: renewed, so a new session
+    h.cursor().execute("select 2")
     assert [c[AUTH] for c in adbc.calls] == ["Bearer tok-1", "Bearer tok-2"]
     assert provider.acquired == 2
 

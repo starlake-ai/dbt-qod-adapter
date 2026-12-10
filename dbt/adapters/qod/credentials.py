@@ -37,8 +37,8 @@ class QodCredentials(Credentials):
 
     The OAuth methods take the token endpoint from `issuer` (OIDC discovery) or from
     an explicit `token_endpoint`. Tokens are renewed `token_refresh_margin_s` seconds
-    before they expire, and a connection older than `max_connection_age_s` is reopened
-    before its next statement.
+    before they expire, and a password connection older than `max_connection_age_s` is
+    reopened before its next statement.
     """
 
     host: str = "localhost"
@@ -65,8 +65,9 @@ class QodCredentials(Credentials):
     audience: Optional[str] = None
     token_cache_dir: Optional[str] = None
     token_refresh_margin_s: int = 300
-    # Reopen a connection older than this before its next statement (0 disables). Keep it
-    # below the edge's session TTL (QOD_SESSION_TTL_SEC, 3600 s by default).
+    # Reopen a password connection older than this before its next statement (0 disables).
+    # Keep it below the edge's session TTL (QOD_SESSION_TTL_SEC, 3600 s by default). A bearer
+    # connection gets a new session from a renewed token, else from the UNAUTHENTICATED retry.
     max_connection_age_s: int = 3300
 
     _ALIASES = {"user": "username", "dbname": "database", "catalog": "database"}

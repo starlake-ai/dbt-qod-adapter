@@ -37,6 +37,9 @@ class FakeOidc:
         self.scopes_supported: Optional[List[str]] = None  # None: not advertised
         self.device_pending = 1  # authorization_pending answers before success
         self.device_slow_down = 0
+        self.token_down = False  # the token endpoint answers 503
+        self.redirect_get_to: Optional[str] = None  # every GET answers 302 to this URL
+        self.redirect_post_to: Optional[str] = None  # every POST answers 302 to this URL
         self.issued = 0
         self.lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
@@ -99,11 +102,20 @@ class FakeOidc:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _redirect(self, location: str) -> None:
+                self.send_response(302)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self) -> None:  # noqa: N802
+                headers = {k: v for k, v in self.headers.items()}
                 fake.requests.append(
-                    {"path": self.path, "method": "GET", "form": {}, "headers": {}}
+                    {"path": self.path, "method": "GET", "form": {}, "headers": headers}
                 )
-                if self.path == "/realms/test/.well-known/openid-configuration":
+                if fake.redirect_get_to:
+                    self._redirect(fake.redirect_get_to)
+                elif self.path == "/realms/test/.well-known/openid-configuration":
                     self._send(
                         200,
                         {
@@ -128,6 +140,12 @@ class FakeOidc:
                 fake.requests.append(
                     {"path": self.path, "method": "POST", "form": form, "headers": headers}
                 )
+                if fake.redirect_post_to:
+                    self._redirect(fake.redirect_post_to)
+                    return
+                if fake.token_down and self.path == "/token":
+                    self._send(503, {"error": "temporarily_unavailable"})
+                    return
                 if not fake._client_ok(form, headers):
                     self._send(
                         401,

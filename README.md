@@ -77,7 +77,7 @@ Common fields:
   default `client_secret_post`, unless discovery lists only `client_secret_basic`.
 - `token_refresh_margin_s` (default `300`): renew a token this many seconds before it
   expires (capped at half its lifetime).
-- `max_connection_age_s` (default `3300`, every method, `0` disables): reopen a
+- `max_connection_age_s` (default `3300`, `password` only, `0` disables): reopen a
   connection older than this before its next statement (see *Session lifetime*).
 - `token_cache_dir`: where `device_code` keeps its refresh token (default: the user
   cache directory, `%LOCALAPPDATA%\dbt-qod`, `~/Library/Caches/dbt-qod` or
@@ -148,6 +148,11 @@ token comes back the adapter warns, and the next run asks to sign in again. Entr
 example: `scope: <qod-app-client-id>/.default`. The token's audience must be the client
 id QoD validates (Keycloak: an audience mapper on the client).
 
+Runs of one profile share the cached refresh token. With a provider that rotates refresh
+tokens and revokes them on reuse (Okta and Auth0 can be set up so), two runs renewing at
+the same time can revoke it, and the next run asks to sign in again. Give concurrent
+runs their own `token_cache_dir` to avoid it.
+
 A QoD personal access token (tenant users only; not with `superuser: true`):
 
 ```yaml
@@ -182,12 +187,17 @@ optionally `expires_in`), run through the shell:
   issued, else the original grant, a re-read `token_file`, or a re-run
   `token_command`). This is safe because the adapter keeps no session state on the
   edge (autocommit, no TEMP relations, no prepared statements across calls).
-- A statement the edge refuses as `UNAUTHENTICATED` is retried once on a new connection
-  with a renewed token. The edge authenticates a call, and checks its session, before
-  running anything, so the refused statement had not run.
+- A statement the edge refuses as `UNAUTHENTICATED` is retried once on a new connection,
+  with a renewed token when the method can renew one. The edge authenticates a call, and
+  checks its session, before running anything, so the refused statement had not run.
   The retry is decided on the driver's status code (or its gRPC trailer), never on the
   word appearing in an error message.
 - An inline `token` cannot be renewed: the adapter warns when it is about to expire.
+- A renewal that fails (the identity provider down, a `device_code` run with no
+  terminal) keeps the current token while it is valid, with one warning, and is tried
+  again every 30 s; the open connection keeps working, since the edge checked the token
+  at its handshake. Only a new connection needs a valid token: if the token has expired
+  when the session ends, the retry's new connection fails with the renewal's error.
 - Once a statement is running, its token expiring does not stop it: the edge checks
   the session when the statement starts, not while it streams the result.
 
@@ -199,11 +209,19 @@ time after the handshake, whatever the credential (password, PAT or OIDC token) 
 however busy the connection: `QOD_SESSION_TTL_SEC` on the edge, 3600 s by default. A
 call after it is refused as `UNAUTHENTICATED`.
 
-So before each statement the adapter also reopens a connection older than
-`max_connection_age_s` (default 3300 s). A connection whose token is due at the same
-time is reopened once, on the new token. Keep `max_connection_age_s` below the edge's
-`QOD_SESSION_TTL_SEC` (lower it if your edge uses a shorter TTL); `0` turns the check
-off and leaves only the retry on `UNAUTHENTICATED`.
+- `password`: before each statement the adapter reopens a connection older than
+  `max_connection_age_s` (default 3300 s). The new Basic handshake opens a new session.
+  Keep `max_connection_age_s` below the edge's `QOD_SESSION_TTL_SEC` (lower it if your
+  edge uses a shorter TTL); `0` turns the check off and leaves only the retry on
+  `UNAUTHENTICATED`.
+- Bearer tokens: the edge keeps one session per token (with the same `tenant` and
+  `pool`), shared by every connection that presents it, dbt's threads included. A
+  reopen on the same token lands in that session, which still ends at the same time, so
+  the adapter does not reopen by age. A connection moves to a new session when its token
+  is renewed. When the session ends first (a PAT, a token living longer than the
+  session, a `token_file` or `token_command` that hands back the same token), the next
+  statement is refused as `UNAUTHENTICATED` and retried once on a new connection, which
+  opens a new session. That costs one refused call per session; no statement runs twice.
 
 ## Supported
 
