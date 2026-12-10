@@ -174,7 +174,9 @@ def test_reopens_on_a_fresh_token_within_the_margin(adbc, clock):
     now = clock.t
     t1 = AccessToken("tok-1", expires_at=now + 3600, obtained_at=now)
     t2 = AccessToken("tok-2", expires_at=now + 7200, obtained_at=now + 3400)
-    h = handle_with(adbc, ListProvider([t1, t2]), token_refresh_margin_s=300)
+    h = handle_with(
+        adbc, ListProvider([t1, t2]), token_refresh_margin_s=300, max_connection_age_s=0
+    )
     cur = h.cursor()
     cur.execute("select 1")
     clock.t = now + 3200  # 400 s left: outside the margin
@@ -192,7 +194,7 @@ def test_reopens_on_a_fresh_token_within_the_margin(adbc, clock):
 def test_no_reopen_when_the_provider_has_nothing_newer(adbc, clock):
     now = clock.t
     t1 = AccessToken("tok-1", expires_at=now + 3600, obtained_at=now)
-    h = handle_with(adbc, ListProvider([t1]))
+    h = handle_with(adbc, ListProvider([t1]), max_connection_age_s=0)
     clock.t = now + 3500
     h.cursor().execute("select 1")
     h.cursor().execute("select 2")
@@ -203,7 +205,7 @@ def test_static_token_is_never_reopened(adbc, clock):
     now = clock.t
     t1 = AccessToken("tok-1", expires_at=now + 100, obtained_at=now - 3500)
     provider = ListProvider([t1], renewable=False)
-    h = handle_with(adbc, provider)
+    h = handle_with(adbc, provider, max_connection_age_s=0)
     h.cursor().execute("select 1")
     assert len(adbc.conns) == 1 and provider.acquired == 1
 
@@ -263,3 +265,49 @@ def test_update_count_statements_still_succeed(adbc):
     cur = conn.handle.cursor()
     cur.execute("drop table t")
     assert cur.fetchall() == []
+
+
+# --------------------------------------------------------------------------- connection age
+
+
+def test_old_password_connection_is_reopened(adbc, clock):
+    conn = open_connection(creds(username="admin", password="pw"))
+    start = clock.t
+    cur = conn.handle.cursor()
+    clock.t = start + 3299
+    cur.execute("select 1")
+    assert len(adbc.conns) == 1
+    clock.t = start + 3300
+    cur.execute("select 2")
+    assert len(adbc.conns) == 2 and adbc.conns[0].closed
+    assert adbc.calls[1]["username"] == "admin" and AUTH not in adbc.calls[1]
+    assert adbc.statements[-1] == (1, "select 2")
+    clock.t = start + 3400  # the age counts from the reopen
+    cur.execute("select 3")
+    assert len(adbc.conns) == 2
+
+
+def test_old_pat_connection_is_reopened_with_the_same_token(adbc, clock):
+    conn = open_connection(creds(token="qod_pat_abc", max_connection_age_s=600))
+    clock.t += 600
+    conn.handle.cursor().execute("select 1")
+    assert [c[AUTH] for c in adbc.calls] == ["Bearer qod_pat_abc"] * 2
+
+
+def test_age_and_token_due_reopen_once(adbc, clock):
+    now = clock.t
+    t1 = AccessToken("tok-1", expires_at=now + 3600, obtained_at=now)
+    t2 = AccessToken("tok-2", expires_at=now + 7200, obtained_at=now + 3400)
+    provider = ListProvider([t1, t2])
+    h = handle_with(adbc, provider, max_connection_age_s=3300)
+    clock.t = now + 3400  # both too old and within the 300 s margin
+    h.cursor().execute("select 1")
+    assert [c[AUTH] for c in adbc.calls] == ["Bearer tok-1", "Bearer tok-2"]
+    assert provider.acquired == 2
+
+
+def test_zero_disables_the_age_check(adbc, clock):
+    conn = open_connection(creds(username="admin", password="pw", max_connection_age_s=0))
+    clock.t += 100000
+    conn.handle.cursor().execute("select 1")
+    assert len(adbc.conns) == 1

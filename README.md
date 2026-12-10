@@ -75,6 +75,8 @@ Common fields:
   default `client_secret_post`, unless discovery lists only `client_secret_basic`.
 - `token_refresh_margin_s` (default `300`): renew a token this many seconds before it
   expires (capped at half its lifetime).
+- `max_connection_age_s` (default `3300`, every method, `0` disables): reopen a
+  connection older than this before its next statement (see *Session lifetime*).
 - `token_cache_dir`: where `device_code` keeps its refresh token (default: the user
   cache directory, `%LOCALAPPDATA%\dbt-qod`, `~/Library/Caches/dbt-qod` or
   `~/.cache/dbt-qod`).
@@ -173,13 +175,24 @@ optionally `expires_in`), run through the shell:
   edge (autocommit, no TEMP relations, no prepared statements across calls).
 - A statement the edge refuses as `UNAUTHENTICATED` is retried once on a new connection
   with a renewed token. The edge authenticates a call, and checks its session, before
-  running anything, so the refused statement had not run. This also covers the edge's
-  session lifetime (`QOD_SESSION_TTL_SEC`, one hour by default, counted from the
-  connection's first call), which ends a session whatever the credential, Basic
-  included.
+  running anything, so the refused statement had not run.
 - An inline `token` cannot be renewed: the adapter warns when it is about to expire.
 - Once a statement is running, its token expiring does not stop it: the edge checks
   the session when the statement starts, not while it streams the result.
+
+### Session lifetime
+
+The edge validates a credential once, at a connection's first call, and answers with a
+session bearer that the driver sends on every later call. That session ends at a fixed
+time after the handshake, whatever the credential (password, PAT or OIDC token) and
+however busy the connection: `QOD_SESSION_TTL_SEC` on the edge, 3600 s by default. A
+call after it is refused as `UNAUTHENTICATED`.
+
+So before each statement the adapter also reopens a connection older than
+`max_connection_age_s` (default 3300 s). A connection whose token is due at the same
+time is reopened once, on the new token. Keep `max_connection_age_s` below the edge's
+`QOD_SESSION_TTL_SEC` (lower it if your edge uses a shorter TTL); `0` turns the check
+off and leaves only the retry on `UNAUTHENTICATED`.
 
 ## Supported
 

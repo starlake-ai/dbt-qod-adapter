@@ -26,6 +26,12 @@ def test_username_defaults_to_password_auth():
     assert not c.uses_bearer_token
 
 
+def test_max_connection_age_defaults_below_the_edge_session_ttl():
+    c = creds(username="admin")
+    assert c.max_connection_age_s == 3300
+    assert dict(c.connection_info())["max_connection_age_s"] == 3300
+
+
 def test_no_credentials_keeps_the_old_default():
     assert creds().auth_method == "password"
 
@@ -65,6 +71,7 @@ def test_auth_method_case_insensitive():
         ),
         ({"auth_method": "token_command"}, "token_command"),
         ({"token": "x", "token_refresh_margin_s": -1}, "token_refresh_margin_s"),
+        ({"token": "x", "max_connection_age_s": -1}, "max_connection_age_s"),
         ({"token": "x", "token_endpoint_auth_method": "private_key_jwt"}, "client_secret_post"),
     ],
 )

@@ -1,4 +1,3 @@
-import time
 from contextlib import contextmanager
 from typing import Any, ContextManager, Optional
 
@@ -15,6 +14,7 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.sql import SQLConnectionManager
 from dbt_common.exceptions import DbtRuntimeError
 
+from dbt.adapters.qod import auth
 from dbt.adapters.qod.auth import AccessToken, TokenProvider, provider_for
 from dbt.adapters.qod.credentials import QodCredentials
 
@@ -181,7 +181,7 @@ class QodConnectionHandle:
     def _open(self, token: Optional[AccessToken]) -> None:
         self._conn = _adbc_connect(self._creds, token)
         self.token = token
-        self.opened_at = time.time()
+        self.opened_at = auth._now()
 
     def _close_conn(self) -> None:
         if self._conn is not None:
@@ -192,15 +192,29 @@ class QodConnectionHandle:
             self._conn = None
 
     def ensure_fresh(self) -> None:
-        """Reopen on a new token when the current one is within the refresh margin."""
+        """Reopen before a statement when the connection is too old or its token is due.
+
+        Too old: `max_connection_age_s` has passed since it was opened (QoD ends a session
+        at a fixed TTL after its handshake, whatever the credential). Due: the token is
+        within `token_refresh_margin_s` of expiry and the provider has a newer one. One
+        reopen covers both.
+        """
         p = self._provider
-        if p is None or self.token is None or not p.renewable:
+        max_age = self._creds.max_connection_age_s
+        too_old = max_age > 0 and auth._now() - self.opened_at >= max_age
+        due = (
+            p is not None
+            and self.token is not None
+            and p.renewable
+            and self.token.refresh_due(self._creds.token_refresh_margin_s)
+        )
+        if not (too_old or due):
             return
-        if not self.token.refresh_due(self._creds.token_refresh_margin_s):
-            return
-        fresh = p.token()
-        if fresh.value != self.token.value:
-            logger.debug("qod: bearer token due for renewal; reopening the connection")
+        fresh = p.token() if p is not None else None
+        renewed = fresh is not None and self.token is not None and fresh.value != self.token.value
+        if too_old or renewed:
+            why = "connection older than max_connection_age_s" if too_old else "token renewed"
+            logger.debug(f"qod: reopening the connection ({why})")
             self._close_conn()
             self._open(fresh)
 
