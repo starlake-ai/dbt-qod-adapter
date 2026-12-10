@@ -70,6 +70,24 @@ def test_auth_method_case_insensitive():
             "device_authorization_endpoint",
         ),
         ({"auth_method": "token_command"}, "token_command"),
+        (
+            {
+                "auth_method": "client_credentials",
+                "client_id": "a",
+                "client_secret": "b",
+                "issuer": "http://idp.example/realms/qod",
+            },
+            "issuer .* must be an https:// URL",
+        ),
+        (
+            {
+                "auth_method": "device_code",
+                "client_id": "a",
+                "token_endpoint": "https://idp.example/token",
+                "device_authorization_endpoint": "file:///tmp/device",
+            },
+            "device_authorization_endpoint .* must be an https:// URL",
+        ),
         ({"token": "x", "token_refresh_margin_s": -1}, "token_refresh_margin_s"),
         ({"token": "x", "max_connection_age_s": -1}, "max_connection_age_s"),
         ({"token": "x", "token_endpoint_auth_method": "private_key_jwt"}, "client_secret_post"),

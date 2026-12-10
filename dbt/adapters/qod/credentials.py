@@ -4,7 +4,12 @@ from typing import Optional, Tuple
 from dbt.adapters.contracts.connection import Credentials
 from dbt_common.exceptions import DbtRuntimeError
 
-from dbt.adapters.qod.auth import AUTH_METHODS, TOKEN_METHODS, AuthSettings
+from dbt.adapters.qod.auth import (
+    AUTH_METHODS,
+    TOKEN_METHODS,
+    AuthSettings,
+    require_secure_url,
+)
 
 
 @dataclass
@@ -121,6 +126,12 @@ class QodCredentials(Credentials):
                 )
         elif m == "token_command":
             need("token_command")
+        if m in ("client_credentials", "device_code"):
+            # These endpoints receive the client secret and refresh tokens.
+            for name in ("issuer", "token_endpoint", "device_authorization_endpoint"):
+                url = getattr(self, name)
+                if url:
+                    require_secure_url(url, f"qod: {name}")
 
     @property
     def uses_bearer_token(self) -> bool:

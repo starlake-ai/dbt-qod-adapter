@@ -1,3 +1,4 @@
+import re
 from contextlib import contextmanager
 from typing import Any, ContextManager, Optional
 
@@ -26,12 +27,24 @@ logger = AdapterLogger("qod")
 _INCONSISTENT_SCHEMA = "inconsistent schema"
 
 
+# The trailer the ADBC FlightSQL driver appends to an error: "(<gRPC code>; <RPC> ...".
+_GRPC_TRAILER = re.compile(r"\(([A-Za-z]+); ")
+
+
 def _is_unauthenticated(error: BaseException) -> bool:
-    """Whether the edge refused the call's credential or session (gRPC UNAUTHENTICATED)."""
+    """Whether the edge refused the call's credential or session (gRPC UNAUTHENTICATED).
+
+    The answer decides whether a statement is run a second time, so it never rests on the
+    word appearing somewhere in the message (an error may quote the SQL). The driver's
+    status code decides; when an error carries none (one raised while reading the result
+    stream), only the driver's own trailer does: the LAST "(<code>; " of the message, which
+    comes after anything the server or the statement put in it.
+    """
     code = getattr(error, "status_code", None)
     if code is not None and code != AdbcStatusCode.UNKNOWN:
         return code == AdbcStatusCode.UNAUTHENTICATED
-    return "unauthenticated" in str(error).lower()
+    trailers = _GRPC_TRAILER.findall(str(error))
+    return bool(trailers) and trailers[-1] == "Unauthenticated"
 
 
 def _adbc_connect(creds: QodCredentials, token: Optional[AccessToken]) -> Any:

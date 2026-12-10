@@ -195,6 +195,38 @@ def test_unreachable_endpoint(idp):
         provider_for(s).token()
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://idp.example/token",
+        "file:///etc/passwd",
+        "ftp://idp.example/token",
+        "idp.example/token",
+        "https:///token",
+        "http://localhost.evil.example/token",
+    ],
+)
+def test_insecure_endpoint_is_refused_before_any_request(idp, url):
+    s = cc_settings(idp, issuer=None, token_endpoint=url)
+    with pytest.raises(QodAuthError, match="must be an https:// URL"):
+        provider_for(s).token()
+    assert idp.requests_to("/token") == []
+
+
+def test_insecure_discovered_endpoint_is_refused(idp, monkeypatch):
+    doc = {"token_endpoint": "http://idp.example/token"}
+    monkeypatch.setattr(auth, "discover", lambda issuer: doc)
+    with pytest.raises(QodAuthError, match="must be an https:// URL"):
+        provider_for(cc_settings(idp)).token()
+
+
+@pytest.mark.parametrize(
+    "url", ["https://idp.example/t", "http://localhost:8080/t", "http://[::1]:8080/t"]
+)
+def test_secure_and_loopback_urls_are_accepted(url):
+    auth.require_secure_url(url)
+
+
 # --------------------------------------------------------------------------- device code
 
 
@@ -204,6 +236,7 @@ def no_wait(monkeypatch):
     prompts = []
     monkeypatch.setattr(auth, "sleep", lambda s: sleeps.append(s))
     monkeypatch.setattr(auth, "prompt", lambda m: prompts.append(m))
+    monkeypatch.setattr(auth, "interactive", lambda: True)
     return sleeps, prompts
 
 
@@ -256,6 +289,26 @@ def test_device_code_refused_refresh_token_signs_in_again(idp, tmp_path, no_wait
     idp.device_pending = 0
     provider_for(dc_settings(idp, tmp_path)).token()
     assert len(prompts) == 2
+
+
+def test_device_code_fails_fast_without_a_terminal(idp, tmp_path, no_wait, monkeypatch):
+    sleeps, prompts = no_wait
+    monkeypatch.setattr(auth, "interactive", lambda: False)
+    with pytest.raises(QodAuthError, match="not attached to a terminal"):
+        provider_for(dc_settings(idp, tmp_path)).token()
+    assert prompts == [] and sleeps == []
+    assert idp.requests_to("/device") == []
+
+
+def test_device_code_without_a_terminal_still_uses_the_cached_refresh_token(
+    idp, tmp_path, no_wait, monkeypatch
+):
+    idp.issue_refresh_tokens = True
+    idp.device_pending = 0
+    provider_for(dc_settings(idp, tmp_path)).token()  # signed in once, from a terminal
+    auth.reset_providers()
+    monkeypatch.setattr(auth, "interactive", lambda: False)
+    assert provider_for(dc_settings(idp, tmp_path)).token().value
 
 
 def test_device_code_slow_down_backs_off(idp, tmp_path, no_wait):

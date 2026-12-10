@@ -154,6 +154,27 @@ def _token_from_response(payload: Dict[str, Any], source: str) -> Tuple[AccessTo
 
 # --------------------------------------------------------------------------- HTTP
 
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def require_secure_url(url: str, what: str = "URL") -> None:
+    """Refuse an identity-provider URL that is not https (http only to this machine).
+
+    These requests carry the client secret, device codes and refresh tokens, so they
+    never go out in clear; any other scheme (file:, ftp:, ...) is refused too.
+    """
+    parts = urllib.parse.urlsplit(url)
+    scheme, host = parts.scheme.lower(), (parts.hostname or "").lower()
+    if scheme == "https" and host:
+        return
+    if scheme == "http" and (host in _LOOPBACK_HOSTS or host.endswith(".localhost")):
+        return
+    # The URL may come from a discovery document: name it without its query string.
+    shown = url.split("?", 1)[0][:200]
+    raise QodAuthError(
+        f"{what} '{shown}' must be an https:// URL (http:// is accepted for localhost only)"
+    )
+
 
 def _read_json_body(resp: Any) -> Dict[str, Any]:
     try:
@@ -167,6 +188,7 @@ def http_json(
     url: str, form: Optional[Dict[str, str]] = None, headers: Optional[Dict[str, str]] = None
 ) -> Dict[str, Any]:
     """GET (no form) or POST an url-encoded form; return the JSON object answered."""
+    require_secure_url(url)
     body = urllib.parse.urlencode(form).encode("ascii") if form is not None else None
     req = urllib.request.Request(url, data=body, method="POST" if body is not None else "GET")
     req.add_header("Accept", "application/json")
@@ -175,7 +197,7 @@ def http_json(
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310 - https/http only
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:  # noqa: S310 - see require_secure_url
             payload = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err = _read_json_body(e)
@@ -576,6 +598,13 @@ class DeviceCodeProvider(_OAuthProvider):
         return self._device_flow()
 
     def _device_flow(self) -> AccessToken:
+        if not interactive():
+            raise QodAuthError(
+                "auth_method 'device_code' needs a person to sign in, but this run is not "
+                "attached to a terminal and no usable cached refresh token was found; sign in "
+                "once from a terminal (e.g. `dbt debug`), or use client_credentials, "
+                "token_file or token_command for unattended runs"
+            )
         device_ep = self.settings.resolve_device_endpoint()
         form = self._scope_params({})
         headers = self._client_auth(form)
@@ -616,6 +645,21 @@ class DeviceCodeProvider(_OAuthProvider):
 def sleep(seconds: float) -> None:
     """time.sleep, as a function tests can replace."""
     time.sleep(seconds)
+
+
+def interactive() -> bool:
+    """Whether someone can read a sign-in prompt and act on it.
+
+    True when stdin or stderr is a terminal: `dbt run 2>&1 | tee log` still counts, a CI
+    job or a scheduler (neither attached to a terminal) does not.
+    """
+    for stream in (sys.stdin, sys.stderr):
+        try:
+            if stream is not None and stream.isatty():
+                return True
+        except (AttributeError, ValueError):  # replaced or closed stream
+            continue
+    return False
 
 
 def prompt(message: str) -> None:

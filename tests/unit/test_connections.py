@@ -259,6 +259,35 @@ def test_other_errors_are_not_retried(adbc, clock):
     assert len(adbc.conns) == 1
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        # the word quoted from the statement, with and without a driver trailer
+        "Binder Error: column \"unauthenticated\" not found",
+        "[FlightSQL] no table 'UNAUTHENTICATED: x (Unauthenticated; DoGet)' (InvalidArgument; DoGet)",
+    ],
+)
+def test_error_only_mentioning_unauthenticated_is_not_retried(adbc, clock, message):
+    now = clock.t
+    h = handle_with(adbc, ListProvider([AccessToken("tok-1", now + 3600, now)]))
+    adbc.fetch_failures.append(RuntimeError(message))  # no status code
+    with pytest.raises(RuntimeError):
+        h.cursor().execute("insert into t select 1")
+    assert len(adbc.conns) == 1 and len(adbc.statements) == 1
+
+
+def test_unauthenticated_without_status_code_is_recognised_by_the_trailer(adbc, clock):
+    now = clock.t
+    t1 = AccessToken("tok-1", now + 3600, now)
+    t2 = AccessToken("tok-2", now + 3600, now)
+    h = handle_with(adbc, ListProvider([t1, t2]))
+    adbc.fetch_failures.append(
+        OSError("[FlightSQL] session expired (Unauthenticated; DoGet: endpoint 0: [])")
+    )
+    h.cursor().execute("select 1")
+    assert len(adbc.conns) == 2
+
+
 def test_update_count_statements_still_succeed(adbc):
     conn = open_connection(creds(token="x"))
     adbc.fetch_failures.append(RuntimeError("inconsistent schema: Count vs empty"))

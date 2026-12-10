@@ -70,6 +70,8 @@ Common fields:
 - `issuer`: the OIDC issuer; the adapter reads `token_endpoint` and
   `device_authorization_endpoint` from `<issuer>/.well-known/openid-configuration`.
   Set `token_endpoint` (and `device_authorization_endpoint`) to skip discovery.
+  These URLs, and the endpoints a discovery document names, must be `https://`: they
+  receive the client secret and refresh tokens. `http://` is accepted for localhost only.
 - `scope`, `audience`: sent as is on token requests (`audience` only when set).
 - `token_endpoint_auth_method`: `client_secret_post` or `client_secret_basic`; by
   default `client_secret_post`, unless discovery lists only `client_secret_basic`.
@@ -134,7 +136,10 @@ Device code, for a person running dbt on their machine:
 ```
 
 The first run prints a URL and a code on stderr; once signed in, the refresh token is
-cached (file mode 0600) and later runs sign in silently until it expires. Many providers
+cached (file mode 0600) and later runs sign in silently until it expires. A run with no
+terminal (neither stdin nor stderr: CI, a scheduler) never prompts: it uses the cached
+refresh token, and fails at once when there is none or it was refused. Use
+`client_credentials`, `token_file` or `token_command` for unattended runs. Many providers
 issue a refresh token only for the `offline_access` scope (Entra ID among them), so
 `device_code` adds it to `scope` when the issuer's discovery document lists it in
 `scopes_supported`, and never otherwise (some providers refuse a scope they do not
@@ -180,6 +185,8 @@ optionally `expires_in`), run through the shell:
 - A statement the edge refuses as `UNAUTHENTICATED` is retried once on a new connection
   with a renewed token. The edge authenticates a call, and checks its session, before
   running anything, so the refused statement had not run.
+  The retry is decided on the driver's status code (or its gRPC trailer), never on the
+  word appearing in an error message.
 - An inline `token` cannot be renewed: the adapter warns when it is about to expire.
 - Once a statement is running, its token expiring does not stop it: the edge checks
   the session when the statement starts, not while it streams the result.
