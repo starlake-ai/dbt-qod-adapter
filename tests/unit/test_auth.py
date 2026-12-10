@@ -266,6 +266,57 @@ def test_device_code_slow_down_backs_off(idp, tmp_path, no_wait):
     assert sleeps == [1.0, 6.0]
 
 
+@pytest.mark.parametrize(
+    "supported, scope, expected",
+    [
+        (["openid", "offline_access"], "openid", "openid offline_access"),
+        (["openid", "offline_access"], None, "offline_access"),
+        (["openid", "offline_access"], "offline_access openid", "offline_access openid"),
+        (["openid"], "openid", "openid"),
+        (None, "openid", "openid"),
+    ],
+)
+def test_device_code_adds_offline_access_only_when_advertised(
+    idp, tmp_path, no_wait, supported, scope, expected
+):
+    idp.scopes_supported = supported
+    idp.issue_refresh_tokens = True
+    idp.device_pending = 0
+    p = provider_for(dc_settings(idp, tmp_path, scope=scope))
+    p.token()
+    (dev,) = idp.requests_to("/device")
+    assert dev["form"].get("scope") == expected
+    # the refresh grant asks for the same scope
+    auth.reset_providers()
+    provider_for(dc_settings(idp, tmp_path, scope=scope)).token()
+    refresh = idp.requests_to("/token")[-1]["form"]
+    assert refresh["grant_type"] == "refresh_token" and refresh.get("scope") == expected
+
+
+def test_device_code_without_discovery_leaves_the_scope(idp, tmp_path, no_wait):
+    idp.device_pending = 0
+    s = dc_settings(
+        idp,
+        tmp_path,
+        issuer=None,
+        token_endpoint=idp.base + "/token",
+        device_authorization_endpoint=idp.base + "/device",
+        scope="openid",
+    )
+    provider_for(s).token()
+    assert idp.requests_to("/device")[0]["form"]["scope"] == "openid"
+    assert idp.requests_to("openid-configuration") == []
+
+
+def test_device_code_warns_when_no_refresh_token(idp, tmp_path, no_wait, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(auth.logger, "warning", lambda m: warnings.append(m))
+    idp.scopes_supported = ["openid", "offline_access"]
+    idp.device_pending = 0  # issue_refresh_tokens stays False
+    provider_for(dc_settings(idp, tmp_path, scope="openid")).token()
+    assert len(warnings) == 1 and "no refresh token" in warnings[0]
+
+
 # ------------------------------------------------------------------- static, file, command
 
 

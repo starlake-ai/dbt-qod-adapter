@@ -34,6 +34,7 @@ class FakeOidc:
         self.issue_refresh_tokens = False
         self.refresh_ok = True
         self.auth_methods = ["client_secret_post", "client_secret_basic"]
+        self.scopes_supported: Optional[List[str]] = None  # None: not advertised
         self.device_pending = 1  # authorization_pending answers before success
         self.device_slow_down = 0
         self.issued = 0
@@ -110,6 +111,11 @@ class FakeOidc:
                             "token_endpoint": fake.base + "/token",
                             "device_authorization_endpoint": fake.base + "/device",
                             "token_endpoint_auth_methods_supported": fake.auth_methods,
+                            **(
+                                {"scopes_supported": fake.scopes_supported}
+                                if fake.scopes_supported is not None
+                                else {}
+                            ),
                         },
                     )
                 else:

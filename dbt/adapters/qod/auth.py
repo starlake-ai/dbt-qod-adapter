@@ -40,6 +40,7 @@ logger = AdapterLogger("qod")
 HTTP_TIMEOUT_S = 30
 COMMAND_TIMEOUT_S = 120
 DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+OFFLINE_ACCESS = "offline_access"
 
 # auth_method values that send `Authorization: Bearer <token>`.
 TOKEN_METHODS = ("token", "client_credentials", "device_code", "token_command")
@@ -438,9 +439,14 @@ class _OAuthProvider(TokenProvider):
         form["client_secret"] = s.client_secret
         return {}
 
+    def _scope(self) -> Optional[str]:
+        """The scope requested from the provider."""
+        return self.settings.scope
+
     def _scope_params(self, form: Dict[str, str]) -> Dict[str, str]:
-        if self.settings.scope:
-            form["scope"] = self.settings.scope
+        scope = self._scope()
+        if scope:
+            form["scope"] = scope
         if self.settings.audience:
             form["audience"] = self.settings.audience
         return form
@@ -492,13 +498,35 @@ class DeviceCodeProvider(_OAuthProvider):
 
     Prints the verification URL and user code, polls the token endpoint, and caches the
     refresh token on disk (one file per issuer + client + scope, mode 0600) so later runs
-    sign in silently. Request `offline_access` in `scope` when the provider only issues
-    refresh tokens for it (Entra ID does).
+    sign in silently. `offline_access` is added to the requested scope when the issuer's
+    discovery document lists it in `scopes_supported` (providers such as Entra ID issue a
+    refresh token only for it); never otherwise, since some providers refuse an unknown
+    scope.
     """
 
     def __init__(self, settings: AuthSettings) -> None:
         super().__init__(settings)
         self._refresh_token = self._load_cached_refresh_token()
+        self._effective_scope: Optional[str] = None
+        self._scope_resolved = False
+
+    def _scope(self) -> Optional[str]:
+        if not self._scope_resolved:
+            self._effective_scope = self._with_offline_access(self.settings.scope)
+            self._scope_resolved = True
+        return self._effective_scope
+
+    def _with_offline_access(self, scope: Optional[str]) -> Optional[str]:
+        words = (scope or "").split()
+        if OFFLINE_ACCESS in words or not self.settings.issuer:
+            return scope
+        try:
+            supported = discover(self.settings.issuer).get("scopes_supported")
+        except QodAuthError:
+            return scope  # no discovery: do not guess
+        if isinstance(supported, list) and OFFLINE_ACCESS in supported:
+            return " ".join(words + [OFFLINE_ACCESS])
+        return scope
 
     # -- refresh-token cache
 

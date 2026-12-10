@@ -130,14 +130,18 @@ Device code, for a person running dbt on their machine:
       auth_method: device_code
       issuer: https://sso.example.com/realms/qod
       client_id: qod-cli                 # a public client with the device grant enabled
-      scope: openid offline_access
+      scope: openid
 ```
 
 The first run prints a URL and a code on stderr; once signed in, the refresh token is
-cached (file mode 0600) and later runs sign in silently until it expires. Ask for
-`offline_access` when the provider issues refresh tokens only with it (Entra ID:
-`scope: <qod-app-client-id>/.default offline_access`). The token's audience must be the
-client id QoD validates (Keycloak: an audience mapper on the client).
+cached (file mode 0600) and later runs sign in silently until it expires. Many providers
+issue a refresh token only for the `offline_access` scope (Entra ID among them), so
+`device_code` adds it to `scope` when the issuer's discovery document lists it in
+`scopes_supported`, and never otherwise (some providers refuse a scope they do not
+know). Without `issuer` (explicit endpoints) the scope is sent as written. If no refresh
+token comes back the adapter warns, and the next run asks to sign in again. Entra ID
+example: `scope: <qod-app-client-id>/.default`. The token's audience must be the client
+id QoD validates (Keycloak: an audience mapper on the client).
 
 A QoD personal access token (tenant users only; not with `superuser: true`):
 
