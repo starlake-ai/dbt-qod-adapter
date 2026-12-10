@@ -1,8 +1,10 @@
+import time
 from contextlib import contextmanager
 from typing import Any, ContextManager, Optional
 
 import adbc_driver_flightsql.dbapi as flight_sql
 from adbc_driver_flightsql import DatabaseOptions
+from adbc_driver_manager import AdbcStatusCode
 
 from dbt.adapters.contracts.connection import (
     AdapterResponse,
@@ -13,6 +15,7 @@ from dbt.adapters.events.logging import AdapterLogger
 from dbt.adapters.sql import SQLConnectionManager
 from dbt_common.exceptions import DbtRuntimeError
 
+from dbt.adapters.qod.auth import AccessToken, TokenProvider, provider_for
 from dbt.adapters.qod.credentials import QodCredentials
 
 logger = AdapterLogger("qod")
@@ -23,6 +26,44 @@ logger = AdapterLogger("qod")
 _INCONSISTENT_SCHEMA = "inconsistent schema"
 
 
+def _is_unauthenticated(error: BaseException) -> bool:
+    """Whether the edge refused the call's credential or session (gRPC UNAUTHENTICATED)."""
+    code = getattr(error, "status_code", None)
+    if code is not None and code != AdbcStatusCode.UNKNOWN:
+        return code == AdbcStatusCode.UNAUTHENTICATED
+    return "unauthenticated" in str(error).lower()
+
+
+def _adbc_connect(creds: QodCredentials, token: Optional[AccessToken]) -> Any:
+    """Open an ADBC FlightSQL connection: Basic credentials, or `Authorization: Bearer`."""
+    scheme = "tls" if creds.use_tls else "tcp"
+    uri = f"grpc+{scheme}://{creds.host}:{creds.port}"
+
+    header = DatabaseOptions.RPC_CALL_HEADER_PREFIX.value
+    db_kwargs = {
+        header + "tenant": str(creds.tenant),
+        header + "pool": str(creds.pool),
+    }
+    if token is not None:
+        db_kwargs[DatabaseOptions.AUTHORIZATION_HEADER.value] = f"Bearer {token.value}"
+    else:
+        if creds.username:
+            db_kwargs["username"] = str(creds.username)
+        if creds.password:
+            db_kwargs["password"] = str(creds.password)
+    if creds.use_tls and creds.tls_skip_verify:
+        db_kwargs[DatabaseOptions.TLS_SKIP_VERIFY.value] = "true"
+    if creds.superuser:
+        db_kwargs[header + "superuser"] = "true"
+
+    try:
+        return flight_sql.connect(uri=uri, db_kwargs=db_kwargs)
+    except Exception as e:  # noqa: BLE001
+        # The driver's message never echoes option values (the token).
+        logger.debug(f"Error connecting to qod edge at {uri}: {e}")
+        raise DbtRuntimeError(f"Could not connect to qod edge at {uri}: {e}") from e
+
+
 class QodCursor:
     """DBAPI cursor wrapper that forces server-side execution.
 
@@ -31,15 +72,36 @@ class QodCursor:
     `execute()` and serve dbt's later `fetch*` calls from it. SELECTs are buffered
     the same way (dbt materializes them to agate tables anyway). ACL denials raise
     at prepare (inside `execute`) and propagate.
+
+    Before each statement the handle renews a bearer token that is within its
+    refresh margin (reopening the ADBC connection). A statement the edge refuses as
+    UNAUTHENTICATED is retried once on a fresh connection: the edge authenticates a
+    call, and checks its session, before it runs anything, so the refused statement
+    did not run.
     """
 
-    def __init__(self, cursor: Any) -> None:
-        self._cursor = cursor
+    def __init__(self, handle: "QodConnectionHandle") -> None:
+        self._handle = handle
+        self._cursor: Any = None
         self._buffer: list = []
         self._pos = 0
 
     def execute(self, sql: str, bindings: Optional[Any] = None) -> None:
+        self._handle.ensure_fresh()
+        try:
+            self._run(sql, bindings)
+        except Exception as e:  # noqa: BLE001
+            if not _is_unauthenticated(e):
+                raise
+            logger.debug("qod: the edge refused the session (UNAUTHENTICATED); reconnecting once")
+            self._handle.reconnect(reject=self._handle.token)
+            self._run(sql, bindings)
+
+    def _run(self, sql: str, bindings: Optional[Any]) -> None:
+        self._close_raw()
         self._pos = 0
+        self._buffer = []
+        self._cursor = self._handle.raw_cursor()
         if bindings is None:
             self._cursor.execute(sql)
         else:
@@ -54,7 +116,7 @@ class QodCursor:
 
     @property
     def description(self):
-        return self._cursor.description
+        return self._cursor.description if self._cursor is not None else None
 
     @property
     def rowcount(self) -> int:
@@ -81,21 +143,78 @@ class QodCursor:
         self._pos = len(self._buffer)
         return rest
 
+    def _close_raw(self) -> None:
+        if self._cursor is not None:
+            try:
+                self._cursor.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._cursor = None
+
     def close(self) -> None:
-        try:
-            self._cursor.close()
-        except Exception:  # noqa: BLE001
-            pass
+        self._close_raw()
 
 
 class QodConnectionHandle:
-    """Minimal DBAPI connection wrapper around an ADBC FlightSQL connection."""
+    """DBAPI connection wrapper around an ADBC FlightSQL connection it can reopen.
 
-    def __init__(self, conn: Any) -> None:
-        self._conn = conn
+    The adapter keeps no session state on the edge (autocommit, no BEGIN/COMMIT, no
+    TEMP relations, no prepared statement kept across calls), so closing the ADBC
+    connection and opening a new one between two statements is invisible to dbt.
+    """
+
+    def __init__(
+        self, credentials: QodCredentials, provider: Optional[TokenProvider] = None
+    ) -> None:
+        self._creds = credentials
+        self._provider = provider
+        self._conn: Any = None
+        self.token: Optional[AccessToken] = None
+        self.opened_at: float = 0.0
+        self._open(provider.token() if provider is not None else None)
+
+    @property
+    def token_expires_at(self) -> Optional[float]:
+        """Epoch seconds at which the bearer token expires; None if unknown or no token."""
+        return self.token.expires_at if self.token is not None else None
+
+    def _open(self, token: Optional[AccessToken]) -> None:
+        self._conn = _adbc_connect(self._creds, token)
+        self.token = token
+        self.opened_at = time.time()
+
+    def _close_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._conn = None
+
+    def ensure_fresh(self) -> None:
+        """Reopen on a new token when the current one is within the refresh margin."""
+        p = self._provider
+        if p is None or self.token is None or not p.renewable:
+            return
+        if not self.token.refresh_due(self._creds.token_refresh_margin_s):
+            return
+        fresh = p.token()
+        if fresh.value != self.token.value:
+            logger.debug("qod: bearer token due for renewal; reopening the connection")
+            self._close_conn()
+            self._open(fresh)
+
+    def reconnect(self, reject: Optional[AccessToken] = None) -> None:
+        """Reopen the connection; a token the edge refused (`reject`) is renewed first."""
+        token = self._provider.token(reject=reject) if self._provider is not None else None
+        self._close_conn()
+        self._open(token)
+
+    def raw_cursor(self) -> Any:
+        return self._conn.cursor()
 
     def cursor(self) -> QodCursor:
-        return QodCursor(self._conn.cursor())
+        return QodCursor(self)
 
     def cancel(self) -> None:
         pass
@@ -107,10 +226,7 @@ class QodConnectionHandle:
         pass
 
     def close(self) -> None:
-        try:
-            self._conn.close()
-        except Exception:  # noqa: BLE001
-            pass
+        self._close_conn()
 
 
 class QodConnectionManager(SQLConnectionManager):
@@ -123,32 +239,17 @@ class QodConnectionManager(SQLConnectionManager):
             return connection
 
         creds: QodCredentials = connection.credentials
-        scheme = "tls" if creds.use_tls else "tcp"
-        uri = f"grpc+{scheme}://{creds.host}:{creds.port}"
-
-        header = DatabaseOptions.RPC_CALL_HEADER_PREFIX.value
-        db_kwargs = {
-            header + "tenant": str(creds.tenant),
-            header + "pool": str(creds.pool),
-        }
-        if creds.username:
-            db_kwargs["username"] = str(creds.username)
-        if creds.password:
-            db_kwargs["password"] = str(creds.password)
-        if creds.use_tls and creds.tls_skip_verify:
-            db_kwargs[DatabaseOptions.TLS_SKIP_VERIFY.value] = "true"
-        if creds.superuser:
-            db_kwargs[header + "superuser"] = "true"
-
         try:
-            conn = flight_sql.connect(uri=uri, db_kwargs=db_kwargs)
+            provider = provider_for(creds.auth_settings()) if creds.uses_bearer_token else None
+            handle = QodConnectionHandle(creds, provider)
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"Error connecting to qod edge at {uri}: {e}")
             connection.handle = None
             connection.state = ConnectionState.FAIL
-            raise DbtRuntimeError(f"Could not connect to qod edge at {uri}: {e}") from e
+            if isinstance(e, DbtRuntimeError):
+                raise
+            raise DbtRuntimeError(f"Could not connect to qod edge: {e}") from e
 
-        connection.handle = QodConnectionHandle(conn)
+        connection.handle = handle
         connection.state = ConnectionState.OPEN
         return connection
 
